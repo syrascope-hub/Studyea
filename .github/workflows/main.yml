@@ -109,6 +109,23 @@ jobs:
             echo "::warning::tools/patch_android.py not found"
           fi
 
+      - name: Fix Gradle script order
+        working-directory: ${{ steps.unzip.outputs.dir }}
+        run: |
+          python3 - <<'EOF'
+          import os, re
+          p = 'android/app/build.gradle.kts'
+          if os.path.exists(p):
+              s = open(p).read()
+              m = re.search(r'^plugins\s*\{.*?^\}[^\n]*\n', s, re.M | re.S)
+              if m:
+                  head = s[:m.start()].splitlines()
+                  imports = [x for x in head if x.startswith('import ')]
+                  other = [x for x in head if not x.startswith('import ')]
+                  s = '\n'.join(imports) + '\n\n' + m.group(0) + '\n' + '\n'.join(other).strip() + '\n' + s[m.end():]
+                  open(p, 'w').write(s)
+          EOF
+
       - name: Resolve packages (3 attempts)
         working-directory: ${{ steps.unzip.outputs.dir }}
         run: |
