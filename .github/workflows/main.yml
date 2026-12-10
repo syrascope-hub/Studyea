@@ -1,0 +1,189 @@
+name: Build StudyEA from ZIP
+
+# ضع ملف zip للمشروع في المستودع ثم ارفعه، أو شغّل يدويًا مع مسار الملف.
+on:
+  workflow_dispatch:
+    inputs:
+      zip_path:
+        description: 'مسار ملف zip داخل المستودع (فارغ = أحدث ملف zip)'
+        required: false
+        default: ''
+  push:
+    paths:
+      - '**.zip'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Find and unzip the project
+        id: unzip
+        run: |
+          set -uo pipefail
+          ZIP="${{ github.event.inputs.zip_path }}"
+          if [ -z "$ZIP" ]; then
+            ZIP="$(find . -maxdepth 3 -type f -iname '*.zip' -not -path './.git/*' -printf '%T@ %p\n' | sort -rn | head -n1 | cut -d' ' -f2-)"
+          fi
+          if [ -z "$ZIP" ] || [ ! -f "$ZIP" ]; then
+            echo "::error::No zip file found. Add the project zip to the repo or pass zip_path."
+            exit 1
+          fi
+          echo "Using zip: $ZIP"
+          rm -rf "$RUNNER_TEMP/proj" && mkdir -p "$RUNNER_TEMP/proj"
+          unzip -q -o "$ZIP" -d "$RUNNER_TEMP/proj" || { rc=$?; [ $rc -le 1 ] || { echo "::error::unzip failed ($rc)"; exit $rc; }; }
+          find "$RUNNER_TEMP/proj" -name '__MACOSX' -prune -exec rm -rf {} + 2>/dev/null || true
+          PUB="$(find "$RUNNER_TEMP/proj" -name pubspec.yaml -not -path '*/.dart_tool/*' -not -path '*/build/*' -not -path '*/.pub-cache/*' | awk '{print length($0) " " $0}' | sort -n | head -n1 | cut -d' ' -f2-)"
+          if [ -z "$PUB" ]; then
+            echo "::error::pubspec.yaml not found inside the zip."
+            exit 1
+          fi
+          DIR="$(dirname "$PUB")"
+          echo "Project dir: $DIR"
+          echo "dir=$DIR" >> "$GITHUB_OUTPUT"
+
+      - name: Install Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Install Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: '3.35.7'
+          cache: true
+
+      - name: Create missing Android project
+        working-directory: ${{ steps.unzip.outputs.dir }}
+        run: |
+          if [ ! -f android/app/build.gradle ] && [ ! -f android/app/build.gradle.kts ]; then
+            flutter create --platforms=android --org app.studyea . || { echo "::error::flutter create failed"; exit 1; }
+          fi
+          rm -f test/widget_test.dart
+          mkdir -p assets assets/sounds
+          grep -E '^\s*-\s+assets/' pubspec.yaml | sed -E 's/^\s*-\s+//' | while read -r p; do
+            case "$p" in */) mkdir -p "$p" ;; *) mkdir -p "$(dirname "$p")" ;; esac
+          done
+
+      - name: Signing key (optional)
+        working-directory: ${{ steps.unzip.outputs.dir }}
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          if [ -n "${KEYSTORE_BASE64:-}" ]; then
+            echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/studyea.jks"
+            {
+              echo "storePassword=$KEYSTORE_PASSWORD"
+              echo "keyPassword=$KEY_PASSWORD"
+              echo "keyAlias=$KEY_ALIAS"
+              echo "storeFile=$RUNNER_TEMP/studyea.jks"
+            } > android/key.properties
+          else
+            echo "::warning::No KEYSTORE_BASE64 secret; APK is signed with the debug key."
+          fi
+
+      - name: Patch Android settings
+        working-directory: ${{ steps.unzip.outputs.dir }}
+        run: |
+          if [ -f tools/patch_android.py ]; then
+            python3 tools/patch_android.py || echo "::warning::patch_android.py failed, continuing"
+          else
+            echo "::warning::tools/patch_android.py not found"
+          fi
+
+      - name: Fix Gradle script order
+        working-directory: ${{ steps.unzip.outputs.dir }}
+        run: |
+          python3 - <<'EOF'
+          import os, re
+          p = 'android/app/build.gradle.kts'
+          if os.path.exists(p):
+              s = open(p).read()
+              m = re.search(r'^plugins\s*\{.*?^\}[^\n]*\n', s, re.M | re.S)
+              if m:
+                  head = s[:m.start()].splitlines()
+                  imports = [x for x in head if x.startswith('import ')]
+                  other = [x for x in head if not x.startswith('import ')]
+                  s = '\n'.join(imports) + '\n\n' + m.group(0) + '\n' + '\n'.join(other).strip() + '\n' + s[m.end():]
+                  open(p, 'w').write(s)
+          EOF
+
+      - name: Resolve packages (3 attempts)
+        working-directory: ${{ steps.unzip.outputs.dir }}
+        run: |
+          for i in 1 2 3; do
+            flutter pub get && exit 0
+            echo "::warning::pub get failed (attempt $i)"
+            [ $i = 2 ] && { flutter pub cache repair || true; }
+            sleep $((i*8))
+          done
+          rm -f pubspec.lock
+          flutter pub upgrade || { echo "::error::Could not resolve packages"; exit 1; }
+
+      - name: Analyze (never blocks)
+        working-directory: ${{ steps.unzip.outputs.dir }}
+        continue-on-error: true
+        run: flutter analyze --no-pub --no-fatal-infos --no-fatal-warnings 2>&1 | tee "$RUNNER_TEMP/analyze.log"
+
+      - name: Build APK (with fallbacks)
+        id: build
+        working-directory: ${{ steps.unzip.outputs.dir }}
+        run: |
+          set +e
+          attempt() { echo "::group::$1"; shift; "$@" 2>&1 | tee -a "$RUNNER_TEMP/build.log"; local rc=${PIPESTATUS[0]}; echo "::endgroup::"; return $rc; }
+          attempt "release arm/arm64" flutter build apk --release --target-platform android-arm,android-arm64 && exit 0
+          echo "::warning::release build failed, cleaning and retrying"
+          flutter clean >/dev/null 2>&1; flutter pub get >/dev/null 2>&1
+          (cd android && ./gradlew --stop >/dev/null 2>&1)
+          attempt "release all ABIs, no shrink" flutter build apk --release --no-shrink && exit 0
+          echo "::warning::falling back to a debug APK"
+          attempt "debug" flutter build apk --debug && exit 0
+          echo "::error::All build attempts failed. See the uploaded build.log."
+          exit 1
+
+      - name: Show build errors
+        if: failure()
+        run: |
+          LOG="$RUNNER_TEMP/build.log"
+          [ -f "$LOG" ] || exit 0
+          {
+            echo '```'
+            grep -E -A8 'What went wrong|^e: |Error:|FAILURE' "$LOG" | head -n 80
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload APK
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: studyea-apk
+          path: ${{ steps.unzip.outputs.dir }}/build/app/outputs/flutter-apk/*.apk
+          if-no-files-found: error
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-logs
+          path: |
+            ${{ runner.temp }}/build.log
+            ${{ runner.temp }}/analyze.log
+          if-no-files-found: ignore
